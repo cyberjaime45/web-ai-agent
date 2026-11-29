@@ -21,6 +21,9 @@ from app.utils.urls import site_domain
 # ``{NAME}`` (canonical) or ``<NAME>`` (legacy): upper-case letters, digits, underscores.
 PLACEHOLDER_RE = re.compile(r"\{([A-Z_][A-Z0-9_]*)\}|<([A-Z_][A-Z0-9_]*)>")
 _SENSITIVE_KEYWORDS = {"PASSWORD", "SECRET", "KEY", "TOKEN"}
+# The run's own model key: for the AI layer's calls to its provider, never a value a flow may type into a page
+# or put in a URL — whoever's key it is (the agent's own, or one an orchestrator handed for this run).
+NOT_FLOW_VALUES = frozenset({"LLM_KEY"})
 _MASK = "******"
 
 
@@ -91,7 +94,7 @@ def resolve_env_placeholders(action: FlowAction) -> FlowAction:
     resolved_args: list[str] = []
     unfilled: list[str] = []
     for arg in action.args:
-        value, missing = substitute(arg, os.environ.get)
+        value, missing = substitute(arg, _flow_value)
         resolved_args.append(value)
         unfilled += [n for n in missing if n not in unfilled]
     if unfilled:
@@ -108,8 +111,15 @@ def resolve_env_placeholders(action: FlowAction) -> FlowAction:
     )
 
 
+def _flow_value(name: str) -> str | None:
+    return None if name in NOT_FLOW_VALUES else os.environ.get(name)
+
+
 def _unfilled_message(names: list[str], action: FlowAction) -> str:
     where = f"step {action.step_num}" + (f" in section '{action.section}'" if action.section else "")
+    if kept := [n for n in names if n in NOT_FLOW_VALUES]:
+        return (f"Variable '{kept[0]}' is not set for a flow: it is the model key of the run, which no step may "
+                f"use (referenced in {where}: {action.raw!r})")
     # names the orchestrator of this run withheld (the Web Agent MCP sets them to nothing, so that neither this
     # process's environment nor .env fills them): the advice to set them here would be wrong
     # (worded as any unset variable is, so that it is diagnosed as the flow's setup: observability.diagnosis)

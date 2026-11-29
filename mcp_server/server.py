@@ -37,6 +37,7 @@ from app.browser.profiles import (
 )
 from app.flow import selection
 from app.flow.placeholders import is_sensitive
+from app.layers.providers import PROVIDERS as LLM_PROVIDERS
 from mcp_server import authoring, results
 from mcp_server.catalog import Catalog, load_environments
 from mcp_server.config import AdapterConfig, ConfigError, load_config
@@ -123,6 +124,41 @@ def _bad_inputs(inputs: dict[str, str] | None, *, secrets: bool = False) -> str 
         if not isinstance(value, str) or not value.strip() or len(value) > 2000:
             return f"{what} {name!r}: the value must be a non-empty string"
     return None
+
+
+_LLM_FIELDS = frozenset({"provider", "model", "effort", "api_key", "base_url"})
+
+
+def _bad_llm(llm: dict[str, str] | None) -> str | None:
+    """Why *llm* (the model a client hands a run) cannot be accepted, or None. An empty provider is "no model"."""
+    if llm is None:
+        return None
+    if not isinstance(llm, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in llm.items()):
+        return "it is an object of text values"
+    if unknown := sorted(set(llm) - _LLM_FIELDS):
+        return f"unknown field {unknown[0]!r} (it takes provider, model, effort, api_key)"
+    provider = llm.get("provider", "")
+    if not provider:
+        return None
+    if provider not in LLM_PROVIDERS:
+        return f"the Web Agent has no client for provider {provider!r} (it has {', '.join(LLM_PROVIDERS)})"
+    for name, most in (("model", 200), ("api_key", 1000)):
+        if not llm.get(name, "").strip() or len(llm[name]) > most or "\n" in llm[name]:
+            return f"{name} must be one line of text, not empty"
+    for name in ("effort", "base_url"):
+        if len(llm.get(name, "")) > 500 or "\n" in llm.get(name, ""):
+            return f"{name} must be one short line of text"
+    return None
+
+
+def _clean_llm(llm: dict[str, str] | None) -> dict[str, str] | None:
+    """What a checked *llm* is kept as: nothing but the provider when it says "no model" (a key that came with
+    it goes nowhere), else the provider, model and key without surrounding blanks."""
+    if llm is None:
+        return None
+    if not llm.get("provider"):
+        return {"provider": ""}
+    return {"provider": llm["provider"], "model": llm["model"].strip(), "api_key": llm["api_key"].strip()}
 
 
 _PLACEHOLDER_NAME = re.compile(r"^[A-Z_][A-Z0-9_]{0,99}$")
@@ -216,7 +252,8 @@ def build_server(config: AdapterConfig) -> FastMCP:
                        metadata: dict[str, str] | None = None,
                        inputs: dict[str, str] | None = None,
                        secrets: dict[str, str] | None = None,
-                       withhold: list[str] | None = None) -> ExecutionStatus:
+                       withhold: list[str] | None = None,
+                       llm: dict[str, str] | None = None) -> ExecutionStatus:
         """Start one flow against one environment. Returns at once with an execution id.
 
         `flow` is a flow id from list_flows; `environment` must be one the flow
@@ -234,8 +271,15 @@ def build_server(config: AdapterConfig) -> FastMCP:
         Agent's own environment or .env: an orchestrator that brokers
         credentials lists the ones it hands no value for, and a step that uses
         one then fails saying so instead of signing in with a value the
-        orchestrator never released.
+        orchestrator never released. `llm` is the model an orchestrator
+        decides for this run: `provider` (openai, gemini or anthropic), `model`
+        and `api_key`, used in place of the Web Agent's own AI_PROVIDER,
+        LLM_MODEL and LLM_KEY for this run and kept nowhere; an empty
+        `provider` runs it without a model. Left out, the Web Agent's own
+        configuration applies.
         """
+        if problem := _bad_llm(llm):
+            return ExecutionStatus(error=_error(ErrorCode.INVALID_REQUEST, f"Invalid llm: {problem}."))
         if problem := _bad_inputs(inputs):
             return ExecutionStatus(error=_error(ErrorCode.INVALID_REQUEST, f"Invalid inputs: {problem}."))
         if problem := _bad_inputs(secrets, secrets=True):
@@ -274,7 +318,7 @@ def build_server(config: AdapterConfig) -> FastMCP:
                 flow_id=entry.info.id, flow_path=entry.path, environment=env.name,
                 hosts=entry.info.hosts, profile=profile,
                 label=labels.get("build_name") or f"{entry.info.title} · {env.name}",
-                metadata=labels, inputs=inputs, secrets=secrets, withheld=withhold)
+                metadata=labels, inputs=inputs, secrets=secrets, withheld=withhold, llm=_clean_llm(llm))
         except OSError as exc:
             return ExecutionStatus(flow=entry.info.id, environment=env.name, error=_error(
                 ErrorCode.EXECUTION_START_FAILED, f"The execution could not be created: {exc}"))
@@ -313,12 +357,17 @@ def build_server(config: AdapterConfig) -> FastMCP:
 
     @server.tool()
     async def explore_page(url: str, environment: str, depth: int = 1, max_actions: int = 12,
-                           profile: str | None = None, metadata: dict[str, str] | None = None) -> ExecutionStatus:
+                           profile: str | None = None, metadata: dict[str, str] | None = None,
+                           llm: dict[str, str] | None = None) -> ExecutionStatus:
         """Start an execution that opens `url`, inspects the page (controls, forms
         and their fields) and lets test_page try it without submitting anything,
         then drafts a flow. Follow it with get_status; get_result then carries
         `exploration`: the observation, suggested assertions and the draft.
-        The environment must own the page's site, as for run_flow."""
+        The environment must own the page's site, as for run_flow. `llm` is the
+        model for this exploration, as for run_flow: an empty `provider` keeps
+        the planner off; left out, the Web Agent's own configuration applies."""
+        if problem := _bad_llm(llm):
+            return ExecutionStatus(error=_error(ErrorCode.INVALID_REQUEST, f"Invalid llm: {problem}."))
         if problem := authoring.bad_exploration(url, depth, max_actions):
             return ExecutionStatus(error=_error(ErrorCode.INVALID_REQUEST, f"Invalid exploration: {problem}."))
         env = catalog.environment(environment)
@@ -330,7 +379,8 @@ def build_server(config: AdapterConfig) -> FastMCP:
             return ExecutionStatus(environment=env.name, error=_error(
                 ErrorCode.ENVIRONMENT_NOT_ALLOWED,
                 f"Environment {env.name!r} is a production environment and is not enabled on this server."))
-        text = authoring.explore_markdown(url, depth, max_actions)
+        text = authoring.explore_markdown(url, depth, max_actions,
+                                          no_ai=None if llm is None else not llm.get("provider"))
         try:
             entry = catalog.describe_text("exploration.md", text)
         except Exception as exc:                                     # noqa: BLE001 — the text is ours
@@ -352,7 +402,7 @@ def build_server(config: AdapterConfig) -> FastMCP:
             execution = manager.start(
                 flow_id="exploration", flow_path=None, flow_text=text, environment=env.name,
                 hosts=entry.info.hosts, profile=profile, label=labels.get("build_name") or f"Exploration · {url}",
-                metadata=labels)
+                metadata=labels, llm=_clean_llm(llm))
         except OSError as exc:
             return ExecutionStatus(error=_error(
                 ErrorCode.EXECUTION_START_FAILED, f"The execution could not be created: {exc}"))
@@ -393,7 +443,10 @@ def build_server(config: AdapterConfig) -> FastMCP:
                 "available once it has finished.")})
         # A stopped or broken run may still have reported what finished before it stopped.
         report = results.build_result(execution.report_dir) or {}
-        return base.model_copy(update={**report, "error": execution.error_info()})
+        answer = base.model_copy(update={**report, "error": execution.error_info()})
+        if execution.model_key_sha256:      # a model key was handed: should a provider's error have echoed it
+            answer = ExecutionResult.model_validate(results.without_handed(answer.model_dump(mode="json")))
+        return answer
 
     @server.tool(annotations=READ_ONLY)
     async def get_logs(execution_id: str, lines: int = 50) -> ExecutionLogs:
@@ -408,11 +461,12 @@ def build_server(config: AdapterConfig) -> FastMCP:
         if execution is None:
             return ExecutionLogs(execution_id=execution_id, error=_error(
                 ErrorCode.EXECUTION_NOT_FOUND, f"No execution {execution_id!r}."))
-        if not execution.traced:
+        if manager.output_withheld(execution):
             return ExecutionLogs(execution_id=execution_id, source="console.log", error=_error(
                 ErrorCode.RESULT_NOT_AVAILABLE,
-                f"Execution {execution_id} was handed credentials (or its record does not say it was not): its "
-                "console output is not given out. Its result and its report mask them."))
+                f"Execution {execution_id} was handed credentials, or a model key this server does not hold to "
+                "mask (or its record does not say it was not): its console output is not given out. Its result "
+                "and its report are what there is."))
         try:
             values = await asyncio.to_thread(results.credential_values, config.project_root)
         except (OSError, ValueError) as exc:        # the .env cannot be read: nothing could be masked, nothing is given

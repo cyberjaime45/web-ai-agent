@@ -210,12 +210,13 @@ def _bad_id(flow_id: str) -> str | None:
 
 # ── explore ─────────────────────────────────────────────────────────────────
 
-def explore_markdown(url: str, depth: int, max_actions: int) -> str:
+def explore_markdown(url: str, depth: int, max_actions: int, *, no_ai: bool | None = None) -> str:
     """Open the page, inspect it, let test_page decide what to try — without
     submitting any form — and generate a draft. Credentials are never typed.
-    When the client runs without an LLM (WEB_AGENT_MCP_LLM=off), the skill's own
+    When the client runs without an LLM (WEB_AGENT_MCP_LLM=off), or says this
+    exploration has no model (*no_ai*; None: it says nothing), the skill's own
     planner is kept off too."""
-    ai = ' | "max_ai_calls=0"' if llm_off() else ""
+    ai = ' | "max_ai_calls=0"' if (llm_off() if no_ai is None else no_ai) else ""
     return (f"# Exploration — {url}\n\n## Explore\n- goto: \"{url}\"\n- wait_load\n- inspect_page\n"
             f"- test_page: \"depth={depth}\" | \"max_actions={max_actions}\" | \"submit=false\"{ai}\n")
 

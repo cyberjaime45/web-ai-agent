@@ -11,6 +11,7 @@ class ConfigError(Exception):
 
 
 _VALID_PROVIDERS = ("openai", "gemini", "anthropic")
+PROVIDERS = _VALID_PROVIDERS            # the providers there is a client for, for whoever names one (the MCP)
 
 
 def get_provider() -> LLMProvider | None:
@@ -52,4 +53,4 @@ def get_provider() -> LLMProvider | None:
     return ClaudeProvider(api_key=key, model=model)
 
 
-__all__ = ["LLMProvider", "ConfigError", "get_provider"]
+__all__ = ["PROVIDERS", "LLMProvider", "ConfigError", "get_provider"]

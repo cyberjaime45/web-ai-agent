@@ -8,6 +8,7 @@ not say by itself: whether the *execution* worked.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from collections import deque
@@ -59,6 +60,41 @@ _MASK = "******"
 _MAX_LOG_LINE = 2000                # characters of one line: a page dumped on one line is cut
 
 
+# Model keys a client handed with a run (``run_flow``/``explore_page`` ``llm``): masked as the agent's own
+# credentials are, for as long as this server lives. In memory only.
+_HANDED_KEYS: set[str] = set()
+
+
+def key_digest(key: str) -> str:
+    """What a run's record keeps of the model key it was handed: enough to tell later whether this server holds
+    that key (and so can mask it), nothing a key could be had from."""
+    return hashlib.sha256(key.encode("utf-8")).hexdigest()
+
+
+def remember_handed(key: str) -> None:
+    if len(key) >= 4:
+        _HANDED_KEYS.add(key)
+
+
+def without_handed(value: Any) -> Any:
+    """*value* (a result as plain data) with every model key a client handed masked wherever it is text."""
+    if isinstance(value, str):
+        for key in sorted(_HANDED_KEYS, key=len, reverse=True):
+            value = value.replace(key, _MASK)
+        return value
+    if isinstance(value, dict):
+        return {name: without_handed(item) for name, item in value.items()}
+    if isinstance(value, list):
+        return [without_handed(item) for item in value]
+    return value
+
+
+def can_mask(digest: str) -> bool:
+    """Whether the key a run was handed is one this server holds now: handed with that run, or with a later one
+    (an orchestrator hands the same key with every run, so a restarted server learns it again at the next)."""
+    return any(key_digest(key) == digest for key in _HANDED_KEYS)
+
+
 def credential_values(project_root: Path | None) -> list[str]:
     """What to mask in console output: the values this Web Agent holds for variables whose names mark them as
     credentials (``is_sensitive``: PASSWORD, SECRET, KEY, TOKEN) — its own environment and the .env its runs load
@@ -68,7 +104,7 @@ def credential_values(project_root: Path | None) -> list[str]:
     held: dict[str, str | None] = dict(os.environ)
     if project_root is not None:
         held = {**dotenv_values(project_root / ".env"), **held}
-    found: set[str] = set()
+    found: set[str] = {form for key in _HANDED_KEYS for form in (key, quote(key, safe=""), quote_plus(key))}
     for name, value in held.items():
         if not value or len(value) < 4 or not is_sensitive(name):
             continue
