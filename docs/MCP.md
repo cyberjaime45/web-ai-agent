@@ -44,10 +44,10 @@ event, with `execution_id` and the caller's `task_id` when it sent one.
 | Tool | Arguments | Returns |
 |------|-----------|---------|
 | `list_flows` | `environment?`, `markers?` | The flows that can be run (id, title, test cases, `markers` — every tag, a single test's included — and `flow_markers` — the file-wide ones that select, expected outcome, sites opened, environments) and the known environments. `markers` is a `pytest -m` expression (`smoke and non_destructive`) over each flow's `flow_markers` — the same selection `pytest -m` makes; an unregistered name is `INVALID_REQUEST` with the `known` names; `deselected` lists the ids it left out. Run what it returns with `run_flow` |
-| `run_flow` | `flow`, `environment`, `profile?`, `metadata?`, `inputs?`, `secrets?`, `withhold?` | An execution id and `QUEUED`, at once |
+| `run_flow` | `flow`, `environment`, `profile?`, `metadata?`, `inputs?`, `secrets?`, `withhold?`, `llm?` | An execution id and `QUEUED`, at once |
 | `get_status` | `execution_id` | `QUEUED`, `RUNNING`, `COMPLETED`, `FAILED`, `CANCELLED` or `TIMED_OUT`, plus progress |
 | `get_result` | `execution_id` | Test totals, each failure with its step, message, likely cause and evidence files, warnings, report paths |
-| `get_logs` | `execution_id`, `lines` (50; at most 500) | The last lines the run printed (its console output). The values of the Web Agent's own credentials (variables named PASSWORD, SECRET, KEY or TOKEN in its environment and `.env`) are masked as written and as a URL carries them; a credential under another name, or shown transformed, is not. A run that was handed `secrets`, or recorded before 1.5.2, gives none (`RESULT_NOT_AVAILABLE`) |
+| `get_logs` | `execution_id`, `lines` (50; at most 500) | The last lines the run printed (its console output). The values of the Web Agent's own credentials (variables named PASSWORD, SECRET, KEY or TOKEN in its environment and `.env`) are masked as written and as a URL carries them; a credential under another name, or shown transformed, is not. A model key a client handed with a run (`llm`) is masked the same way by a server that holds it: the one that started the run, or a later one once the client has handed the same key with another run. A run that was handed `secrets`, one recorded before 1.5.2, or one handed a model key this server does not hold, gives none (`RESULT_NOT_AVAILABLE`) |
 | `cancel_execution` | `execution_id` | The status after stopping |
 
 Every answer has an `error` field: `null`, or `{code, message, details}`.
@@ -142,6 +142,26 @@ uses one then fails and says so, instead of signing in with a value the
 orchestrator never released. A name also given in `inputs` or `secrets` is
 filled from there; a name that is the run's own setting (`PATH`, `REPORT_DIR`,
 `WEB_AGENT_…`) is refused.
+
+### The model for a run
+
+Run on its own, the Web Agent's AI layer uses its own configuration
+(`AI_PROVIDER`, `LLM_MODEL`, `LLM_KEY` in `.env`). An orchestrator that owns
+the model configuration hands the model with each run instead:
+`run_flow(llm={"provider": "anthropic", "model": "…", "api_key": "…"})`, and
+the same on `explore_page`. What is handed replaces `AI_PROVIDER`, `LLM_MODEL`
+and `LLM_KEY` for that execution only: it reaches the run as environment
+variables, is never written to `execution.json` (which keeps a SHA-256 digest of the
+key, `model_key_sha256`, to know later whether the server can still mask
+it) and never logged, and a later run is handed
+its own, so a change of the orchestrator's model applies from the next run.
+`provider` is one the Web Agent has a client for (`openai`, `gemini`,
+`anthropic`; the manifest's `[llm] providers`); anything else is
+`INVALID_REQUEST` and nothing is started. `{"provider": ""}` runs without a
+model (no L3, no planner), whatever `.env` says. `llm` left out: the Web
+Agent's own configuration, or none when `WEB_AGENT_MCP_LLM=off`. Unlike
+`secrets`, a handed model keeps the run's trace: the key is used by the test
+process to call the provider and is never typed into a page.
 
 ## Writing flows through the MCP
 

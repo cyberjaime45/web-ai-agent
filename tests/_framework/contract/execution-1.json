@@ -63,6 +63,10 @@
           "type": "string",
           "required": true
         },
+        "llm": {
+          "type": "null|object",
+          "required": false
+        },
         "max_actions": {
           "type": "integer",
           "required": false
@@ -311,6 +315,10 @@
           "required": true
         },
         "inputs": {
+          "type": "null|object",
+          "required": false
+        },
+        "llm": {
           "type": "null|object",
           "required": false
         },

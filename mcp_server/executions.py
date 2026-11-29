@@ -104,6 +104,7 @@ class Execution:
     inputs: dict[str, str] = field(default_factory=dict)   # <NAME> values for this run (never secrets)
     withheld: list[str] = field(default_factory=list)      # names this run fills from nowhere of the agent's own
     traced: bool = True                                    # False: the run was handed secrets, so no trace is kept
+    model_key_sha256: str = ""                             # a digest of the model key the client handed this run, if any
     state: ExecutionState = ExecutionState.QUEUED
     created_at: float = field(default_factory=time.time)
     started_at: float | None = None
@@ -151,6 +152,7 @@ class ExecutionManager:
         self._processes: dict[str, asyncio.subprocess.Process] = {}
         self._slots = asyncio.Semaphore(config.max_concurrent)
         self._secrets: dict[str, dict[str, str]] = {}      # per execution, in memory only: never saved or logged
+        self._llm: dict[str, dict[str, str]] = {}          # the model a client handed a run, until it is spawned
         self._host = socket.gethostname()
         self._server_id = uuid.uuid4().hex[:16]
         self._presence = self._present()                   # this server's lock, held until the process ends
@@ -181,11 +183,20 @@ class ExecutionManager:
 
     # ── Public API ──────────────────────────────────────────────────────────
 
+    def output_withheld(self, execution: Execution) -> bool:
+        """Whether this run's console output is given out to nobody: it was handed secrets, or a model key this
+        server does not hold to mask (the run of an earlier server process, until that key is handed again)."""
+        return not execution.traced or bool(execution.model_key_sha256
+                                            and not results.can_mask(execution.model_key_sha256))
+
     def start(self, *, flow_id: str, flow_path: Path | None, environment: str, hosts: list[str],
               profile: str | None, label: str, metadata: dict[str, str],
               inputs: dict[str, str] | None = None, flow_text: str | None = None,
-              secrets: dict[str, str] | None = None, withheld: list[str] | None = None) -> Execution:
+              secrets: dict[str, str] | None = None, withheld: list[str] | None = None,
+              llm: dict[str, str] | None = None) -> Execution:
         """Register an execution and schedule its run. Returns at once, QUEUED.
+        *llm* is the model the client decides for this run (provider, model, api_key; an empty provider: none):
+        it replaces the agent's own AI_PROVIDER, LLM_MODEL and LLM_KEY for this run only and is kept nowhere.
         With *flow_text* instead of *flow_path*, the flow is written into the
         execution's folder (an exploration, which is not a catalog flow).
         *secrets* reach the run as environment variables and nothing else; a run that is handed any keeps no
@@ -204,11 +215,16 @@ class ExecutionManager:
             environment=environment, hosts=hosts, profile=profile, label=label,
             metadata=metadata, directory=str(directory), inputs=dict(inputs or {}),
             withheld=sorted(set(withheld or []) - set(inputs or {}) - set(secrets or {})), traced=not secrets,
+            model_key_sha256=results.key_digest(llm["api_key"]) if llm and llm.get("api_key") else "",
             server=self._server_id if self._presence is not None else None, host=self._host,
         )
         self._executions[execution_id] = execution
         if secrets:
             self._secrets[execution_id] = dict(secrets)
+        if llm is not None:
+            self._llm[execution_id] = dict(llm)
+            if execution.model_key_sha256:          # masked in console output from now on
+                results.remember_handed(llm["api_key"])
         self._save(execution)
         self._log(execution, "queued")
         self._tasks[execution_id] = asyncio.create_task(self._run(execution), name=execution_id)
@@ -294,7 +310,7 @@ class ExecutionManager:
                 state, error = results.judge(
                     execution.report_dir, execution.console_log, execution.exit_code,
                     timed_out=timed_out, cancelled=execution.cancel_requested,
-                    timeout_seconds=self._config.timeout_seconds, secret_run=not execution.traced,
+                    timeout_seconds=self._config.timeout_seconds, secret_run=self.output_withheld(execution),
                     project_root=self._config.project_root)
                 self._finish(execution, state, error)
         except asyncio.CancelledError:
@@ -315,6 +331,7 @@ class ExecutionManager:
         finally:
             self._processes.pop(execution.execution_id, None)
             self._secrets.pop(execution.execution_id, None)
+            self._llm.pop(execution.execution_id, None)
 
     async def _spawn(self, execution: Execution) -> asyncio.subprocess.Process:
         command = [self._config.python, "-m", "pytest", execution.flow_path,
@@ -342,7 +359,13 @@ class ExecutionManager:
             env["TRACE"] = "off"                # a trace keeps every value typed and every request sent
         if self._config.headless:
             env["HEADLESS"] = "true"
-        if llm_off():
+        llm = self._llm.pop(execution.execution_id, None)   # handed over once, as the secrets are
+        if llm is not None:
+            # the client decides this run's model: its provider, model and key in place of the agent's own, or
+            # (an empty provider) none at all. Set even when empty: a variable that is set is not read from .env
+            env["AI_PROVIDER"], env["LLM_MODEL"] = llm.get("provider", ""), llm.get("model", "")
+            env["LLM_KEY"] = llm.get("api_key", "")
+        elif llm_off():
             env["AI_PROVIDER"], env["LLM_KEY"] = "", ""       # the orchestrator runs without an LLM: so does the run
         # The console goes to a file: kept for debugging, never read for results.
         # stdin/stdout must not be inherited — they are the MCP channel.
@@ -432,7 +455,9 @@ class ExecutionManager:
             # a record that does not say, as a plain true, that the run was handed no secrets is taken as one that
             # was (a Web Agent before 1.5.2 wrote no such field): its console output is never given out
             execution = Execution(**{**record, "state": ExecutionState(record["state"]),
-                                     "traced": record.get("traced") is True})
+                                     "traced": record.get("traced") is True,
+                                     "model_key_sha256": digest if isinstance(digest := record.get(
+                                         "model_key_sha256", ""), str) else "unreadable"})
         except (KeyError, TypeError, ValueError):
             return None
         pid, plain = execution.pid, lambda v: v is None or isinstance(v, str)       # noqa: E731
@@ -553,7 +578,7 @@ class ExecutionManager:
             # it ended by itself after its server was gone: what it reported stands
             judged, problem = results.judge(execution.report_dir, execution.console_log, None, timed_out=False,
                                             cancelled=False, timeout_seconds=self._config.timeout_seconds,
-                                            secret_run=not execution.traced,
+                                            secret_run=self.output_withheld(execution),
                                             project_root=self._config.project_root)
             if judged is ExecutionState.COMPLETED:
                 state, error = judged, problem

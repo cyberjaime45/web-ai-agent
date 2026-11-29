@@ -7,7 +7,7 @@ type = "agent"
 name = "web-agent"
 display_name = "Web Agent"
 description = "Autonomous web testing in a real browser: Markdown flows, Playwright, self-healing locators"
-version = "1.5.3"
+version = "1.6.0"
 homepage = "https://github.com/wheelsup/qa_web_agent"
 
 [source]
@@ -36,6 +36,12 @@ provides = ["web.testing", "web.validation"]
 tools = ["list_flows", "run_flow", "get_status", "get_result", "cancel_execution", "get_logs",
          "describe_capabilities", "get_flow", "validate_flow", "save_flow", "explore_page"]
 
+# The model its AI layer may use is the orchestrator's when it is run through one: handed with each run
+# (run_flow and explore_page `llm`), never configured here. Run on its own, it uses its .env (AI_PROVIDER, …).
+[llm]
+use = "optional"
+providers = ["openai", "gemini", "anthropic"]
+
 [config]
 [[config.settings]]
 key = "flows_dir"
@@ -59,7 +65,7 @@ env = "WEB_AGENT_MCP_ALLOW_PRODUCTION"
 default = "false"
 
 [compatibility]
-janus = ">=0.1"
+janus = ">=0.2.3"
 contract = "execution/1"
 
 [remove]
