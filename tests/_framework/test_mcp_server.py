@@ -109,7 +109,8 @@ def test_tools_are_discoverable_and_the_catalog_lists_the_flows(scratch: Path):
         async with _session(_env(scratch)) as session:
             tools = {t.name: t for t in (await session.list_tools()).tools}
             assert set(tools) == {"list_flows", "run_flow", "get_status", "get_result", "cancel_execution", "get_logs",
-                                  "describe_capabilities", "get_flow", "validate_flow", "save_flow", "explore_page"}
+                                  "describe_capabilities", "get_flow", "validate_flow", "save_flow", "explore_page",
+                                  "find_execution"}
             assert all(t.outputSchema for t in tools.values())
 
             catalog = await _call(session, "list_flows")

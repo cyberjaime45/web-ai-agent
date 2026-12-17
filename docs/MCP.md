@@ -49,6 +49,16 @@ event, with `execution_id` and the caller's `task_id` when it sent one.
 | `get_result` | `execution_id` | Test totals, each failure with its step, message, likely cause and evidence files, warnings, report paths |
 | `get_logs` | `execution_id`, `lines` (50; at most 500) | The last lines the run printed (its console output). The values of the Web Agent's own credentials (variables named PASSWORD, SECRET, KEY or TOKEN in its environment and `.env`) are masked as written and as a URL carries them; a credential under another name, or shown transformed, is not. A model key a client handed with a run (`llm`) is masked the same way by a server that holds it: the one that started the run, or a later one once the client has handed the same key with another run. A run that was handed `secrets`, one recorded before 1.5.2, or one handed a model key this server does not hold, gives none (`RESULT_NOT_AVAILABLE`) |
 | `cancel_execution` | `execution_id` | The status after stopping |
+| `find_execution` | `dispatch_id` | The execution a start made, by the `metadata.dispatch_id` it was sent with (see below) |
+
+**One start, one run.** A client may give each `run_flow` or `explore_page` an
+id of its own, `metadata.dispatch_id`. The same start sent again runs nothing
+and answers with the execution it made then; the same id for another flow,
+environment, profile, inputs or page is `INVALID_REQUEST`. A client that lost
+the answer asks `find_execution`. `EXECUTION_NOT_FOUND` with `details.started`
+false means that the start never arrived, and it closes the id: a request still
+on its way is then refused, so the answer stays true. Any other error means
+that it cannot be told. Without an id every call is a new run, as before.
 
 Every answer has an `error` field: `null`, or `{code, message, details}`.
 Codes: `INVALID_REQUEST`, `ENVIRONMENT_NOT_ALLOWED`, `EXECUTION_NOT_FOUND`,
@@ -259,6 +269,9 @@ reports/_executions/web-2676df41967b/
 ├── console.log        the run's console output — for debugging, never read for results
 └── report/            the normal report: report.html, summary.json, test_cases.json, junit.xml, images/, traces/
 ```
+
+Beside these folders, `.starts/` holds one small file per start that named an
+id: the id, the execution it made and a digest of what it asked for.
 
 A finished execution can be read by a later server process. One that was
 running when its server stopped is reported `FAILED`: stopping the server

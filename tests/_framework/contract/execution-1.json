@@ -104,6 +104,33 @@
         "status": "enum[QUEUED,RUNNING,COMPLETED,FAILED,CANCELLED,TIMED_OUT]|null"
       }
     },
+    "find_execution": {
+      "inputs": {
+        "dispatch_id": {
+          "type": "string",
+          "required": true
+        }
+      },
+      "outputs": {
+        "created_at": "null|string",
+        "elapsed_seconds": "null|number",
+        "environment": "null|string",
+        "error": "null|object",
+        "error.code": "enum[INVALID_REQUEST,ENVIRONMENT_NOT_ALLOWED,EXECUTION_NOT_FOUND,EXECUTION_START_FAILED,EXECUTION_TIMEOUT,RESULT_NOT_AVAILABLE,WEB_AGENT_ERROR]",
+        "error.details": "object",
+        "error.message": "string",
+        "execution_id": "null|string",
+        "finished_at": "null|string",
+        "flow": "null|string",
+        "progress": "null|object",
+        "progress.completed": "integer",
+        "progress.current": "null|string",
+        "progress.total": "integer",
+        "progress.unit": "string",
+        "started_at": "null|string",
+        "status": "enum[QUEUED,RUNNING,COMPLETED,FAILED,CANCELLED,TIMED_OUT]|null"
+      }
+    },
     "get_flow": {
       "inputs": {
         "flow": {
