@@ -11,6 +11,7 @@
     validate_flow          parse and lint flow text without saving it
     save_flow              validate and write a flow under the flows folder
     explore_page           an execution that inspects a page and drafts a flow
+    find_execution         the execution a start made, for a client that lost the answer
 
 The tools validate and delegate — the catalog reads flows with the Web
 Agent's parser, the execution manager runs them with the Web Agent's pytest
@@ -55,11 +56,14 @@ from mcp_server.models import (
     Progress,
     ValidationResult,
 )
+from mcp_server.starts import StartRefused
 
 logger = logging.getLogger("web_agent.mcp")
 
 # Reads, as MCP says them: JANUS lists a tool that says nothing as destructive (janus.mcp_provider)
 READ_ONLY = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True)
+# changes nothing outside this agent: it may close the id of a start that never arrived
+LOOKUP = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True)
 
 _INSTRUCTIONS = (
     "The Web Agent MCP: the interface to the Web Agent, which runs Markdown test flows in a real browser. Call list_flows to see the flows "
@@ -71,9 +75,10 @@ _INSTRUCTIONS = (
     "and get a draft, validate_flow, then save_flow."
 )
 _TOOLS = ["list_flows", "run_flow", "get_status", "get_result", "cancel_execution", "get_logs",
-          "describe_capabilities", "get_flow", "validate_flow", "save_flow", "explore_page"]
+          "describe_capabilities", "get_flow", "validate_flow", "save_flow", "explore_page", "find_execution"]
 _MAX_LOG_LINES = 500
 _MAX_METADATA = 20
+_MAX_LABEL = 256
 _MAX_INPUTS = 20
 _INPUT_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")
 
@@ -89,8 +94,10 @@ def _iso(ts: float | None) -> str | None:
 
 
 def _metadata(raw: dict[str, str] | None) -> dict[str, str]:
-    """Free-form labels from the caller, kept small and as text."""
-    return {str(k)[:64]: str(v)[:256] for k, v in list((raw or {}).items())[:_MAX_METADATA]}
+    """Free-form labels from the caller, kept small and as text. The id of the start is always among them: it is
+    what the run is found by."""
+    labels = sorted((raw or {}).items(), key=lambda label: label[0] != "dispatch_id")
+    return {str(k)[:64]: str(v)[:_MAX_LABEL] for k, v in labels[:_MAX_METADATA]}
 
 
 def _status(execution: Execution) -> ExecutionStatus:
@@ -276,7 +283,8 @@ def build_server(config: AdapterConfig) -> FastMCP:
         and `api_key`, used in place of the Web Agent's own AI_PROVIDER,
         LLM_MODEL and LLM_KEY for this run and kept nowhere; an empty
         `provider` runs it without a model. Left out, the Web Agent's own
-        configuration applies.
+        configuration applies. A start whose `metadata.dispatch_id` was sent
+        before runs nothing: it answers with the execution it made then.
         """
         if problem := _bad_llm(llm):
             return ExecutionStatus(error=_error(ErrorCode.INVALID_REQUEST, f"Invalid llm: {problem}."))
@@ -319,6 +327,9 @@ def build_server(config: AdapterConfig) -> FastMCP:
                 hosts=entry.info.hosts, profile=profile,
                 label=labels.get("build_name") or f"{entry.info.title} · {env.name}",
                 metadata=labels, inputs=inputs, secrets=secrets, withheld=withhold, llm=_clean_llm(llm))
+        except StartRefused as exc:
+            return ExecutionStatus(flow=entry.info.id, environment=env.name,
+                                   error=_error(ErrorCode.INVALID_REQUEST, str(exc)))
         except OSError as exc:
             return ExecutionStatus(flow=entry.info.id, environment=env.name, error=_error(
                 ErrorCode.EXECUTION_START_FAILED, f"The execution could not be created: {exc}"))
@@ -403,10 +414,34 @@ def build_server(config: AdapterConfig) -> FastMCP:
                 flow_id="exploration", flow_path=None, flow_text=text, environment=env.name,
                 hosts=entry.info.hosts, profile=profile, label=labels.get("build_name") or f"Exploration · {url}",
                 metadata=labels, llm=_clean_llm(llm))
+        except StartRefused as exc:
+            return ExecutionStatus(environment=env.name, error=_error(ErrorCode.INVALID_REQUEST, str(exc)))
         except OSError as exc:
             return ExecutionStatus(error=_error(
                 ErrorCode.EXECUTION_START_FAILED, f"The execution could not be created: {exc}"))
         return _status(execution)
+
+    @server.tool(annotations=LOOKUP)
+    async def find_execution(dispatch_id: str) -> ExecutionStatus:
+        """The execution a start made, by the `metadata.dispatch_id` run_flow or explore_page was sent with: for a
+        client that lost the answer. Error EXECUTION_NOT_FOUND with `details.started` false: that start never
+        arrived, and is refused if it still does."""
+        if not dispatch_id:
+            return ExecutionStatus(error=_error(
+                ErrorCode.INVALID_REQUEST, "find_execution needs the dispatch_id a start was sent with."))
+        try:
+            start, execution = manager.find(dispatch_id[:_MAX_LABEL])         # as ``_metadata`` keeps it
+        except OSError as exc:
+            return ExecutionStatus(error=_error(ErrorCode.WEB_AGENT_ERROR, f"It cannot be told: {exc}"))
+        if execution is not None:
+            return _status(execution)
+        if start.execution_id is None:
+            return ExecutionStatus(error=_error(
+                ErrorCode.EXECUTION_NOT_FOUND, f"No start {dispatch_id} arrived, and none will be taken under that id "
+                "any more: nothing was started.", started=False, dispatch_id=dispatch_id))
+        return ExecutionStatus(execution_id=start.execution_id, error=_error(
+            ErrorCode.EXECUTION_NOT_FOUND, f"The start {dispatch_id} arrived, and the record of its run "
+            f"({start.execution_id}) is gone.", dispatch_id=dispatch_id))
 
     @server.tool(annotations=READ_ONLY)
     async def get_status(execution_id: str) -> ExecutionStatus:

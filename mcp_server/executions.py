@@ -33,6 +33,9 @@ still working on the same folder, of a server that could hold no lock, and
 records written on another machine are never touched. Where that cannot be
 told, a record is only ever read as lost, and only once its run is long past
 the time any run is allowed.
+
+A start that names an id (``metadata.dispatch_id``) is made once, and its run is
+found by that id (``mcp_server.starts``).
 """
 
 from __future__ import annotations
@@ -43,6 +46,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import signal
 import socket
 import time
@@ -59,6 +63,7 @@ except ImportError:                     # pragma: no cover — elsewhere nothing
 from mcp_server import results
 from mcp_server.config import AdapterConfig, llm_off
 from mcp_server.models import TERMINAL_STATES, ErrorCode, ErrorInfo, ExecutionState
+from mcp_server.starts import Start, StartRefused, Starts, digest
 
 logger = logging.getLogger("web_agent.mcp")
 
@@ -153,6 +158,8 @@ class ExecutionManager:
         self._slots = asyncio.Semaphore(config.max_concurrent)
         self._secrets: dict[str, dict[str, str]] = {}      # per execution, in memory only: never saved or logged
         self._llm: dict[str, dict[str, str]] = {}          # the model a client handed a run, until it is spawned
+        self._starts = Starts(config.executions_dir)
+        self._labelled: dict[str, tuple[str, Any]] = {}      # a record's folder → its execution and its start's id
         self._host = socket.gethostname()
         self._server_id = uuid.uuid4().hex[:16]
         self._presence = self._present()                   # this server's lock, held until the process ends
@@ -202,7 +209,14 @@ class ExecutionManager:
         *secrets* reach the run as environment variables and nothing else; a run that is handed any keeps no
         Playwright trace (a trace records what is typed and sent). *withheld* names the placeholders this run
         must not fill from the agent's own environment or ``.env``: without a value among *inputs* or
-        *secrets*, a step that uses one fails and says so."""
+        *secrets*, a step that uses one fails and says so.
+        A ``dispatch_id`` among *metadata* that came before starts nothing: the run it made then is returned, and
+        StartRefused raised where it made none or asked for another run."""
+        dispatch_id = metadata.get("dispatch_id") or ""
+        asked = digest(flow_id, environment, profile, inputs or {}, sorted(secrets or {}), sorted(set(withheld or [])),
+                       flow_text)
+        if dispatch_id and (before := self._started(dispatch_id)) is not None:
+            return self._again(before, flow_id, environment, asked)
         execution_id = f"web-{uuid.uuid4().hex[:12]}"
         directory = self._config.executions_dir / execution_id
         directory.mkdir(parents=True, exist_ok=False)
@@ -218,6 +232,18 @@ class ExecutionManager:
             model_key_sha256=results.key_digest(llm["api_key"]) if llm and llm.get("api_key") else "",
             server=self._server_id if self._presence is not None else None, host=self._host,
         )
+        self._save(execution)
+        # the id is taken once the record is there, and the run goes only once it is: an id never names a run that
+        # is nowhere, and a start whose id was taken meanwhile (another server's, or closed) leaves nothing behind
+        if dispatch_id:
+            try:
+                before = self._starts.claim(Start(dispatch_id, execution_id, asked))
+            except OSError:
+                shutil.rmtree(directory, ignore_errors=True)
+                raise
+            if before is not None:
+                shutil.rmtree(directory, ignore_errors=True)
+                return self._again(before, flow_id, environment, asked)
         self._executions[execution_id] = execution
         if secrets:
             self._secrets[execution_id] = dict(secrets)
@@ -225,10 +251,46 @@ class ExecutionManager:
             self._llm[execution_id] = dict(llm)
             if execution.model_key_sha256:          # masked in console output from now on
                 results.remember_handed(llm["api_key"])
-        self._save(execution)
         self._log(execution, "queued")
         self._tasks[execution_id] = asyncio.create_task(self._run(execution), name=execution_id)
         return execution
+
+    def _started(self, dispatch_id: str) -> Start | None:
+        return self._starts.get(dispatch_id) or self._earlier(dispatch_id)
+
+    def _earlier(self, dispatch_id: str) -> Start | None:
+        """The run a Web Agent before 1.7.0 started under this id: it is among the labels of its record only."""
+        folders = self._folders()
+        # a record's labels never change: each is read once, and not again for every start that comes
+        for folder in folders:
+            if folder.name not in self._labelled and (execution := self._read(folder)) is not None:
+                self._labelled[folder.name] = (execution.execution_id, execution.metadata.get("dispatch_id"))
+        return next((Start(dispatch_id, execution_id) for execution_id, label in
+                     (self._labelled.get(f.name, ("", None)) for f in folders) if label == dispatch_id), None)
+
+    def _again(self, before: Start, flow_id: str, environment: str, asked: str) -> Execution:
+        """The run a start made when it came the first time. Nothing is run."""
+        if before.execution_id is None:
+            raise StartRefused(f"The start {before.dispatch_id} came too late: whoever sent it asked about it first and "
+                               f"was told that it had not arrived. Nothing was started; a new start takes a new id.")
+        execution = self.get(before.execution_id)
+        if execution is None:
+            raise StartRefused(f"The start {before.dispatch_id} was made before, and the record of its run "
+                               f"({before.execution_id}) is gone. Nothing was started.")
+        same = before.asked == asked if before.asked else (
+            (execution.flow_id, execution.environment) == (flow_id, environment))       # what an earlier version kept
+        if not same:
+            raise StartRefused(f"The start {before.dispatch_id} was used for another run ({execution.execution_id}: "
+                               f"{execution.flow_id} on {execution.environment}). Nothing was started.")
+        self._log(execution, "start came again")
+        return execution
+
+    def find(self, dispatch_id: str) -> tuple[Start, Execution | None]:
+        """The start *dispatch_id* and the run it made. One that never arrived names no run, and from now on it is
+        refused if it still does."""
+        closed = Start(dispatch_id, None)
+        start = self._started(dispatch_id) or self._starts.claim(closed) or closed
+        return start, self.get(start.execution_id) if start.execution_id is not None else None
 
     def get(self, execution_id: str) -> Execution | None:
         if execution_id in self._executions:
@@ -519,13 +581,15 @@ class ExecutionManager:
         except OSError:
             return None
 
+    def _folders(self) -> list[Path]:
+        try:
+            return sorted(p for p in self._config.executions_dir.iterdir() if _ID_RE.match(p.name))
+        except OSError:
+            return []
+
     def _orphans(self) -> list[Execution]:
         found: list[Execution] = []
-        try:
-            folders = sorted(p for p in self._config.executions_dir.iterdir() if _ID_RE.match(p.name))
-        except OSError:
-            return found
-        for folder in folders:
+        for folder in self._folders():
             if folder.name in self._executions:
                 continue
             execution = self._read(folder)
