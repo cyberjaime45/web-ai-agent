@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -71,6 +72,15 @@ def _contract() -> dict:
             "outputs": dict(sorted(_fields(out, out.get("$defs", {})).items())),
         }
     return contract
+
+
+def test_the_manifest_names_exactly_the_tools_that_only_read():
+    """JANUS takes a tool for a read only when both say so: one missing there is refused, one too many is a false word."""
+    manifest = tomllib.loads((Path(__file__).resolve().parents[2] / "janus-extension.toml").read_text(encoding="utf-8"))
+    tools = asyncio.run(build_server(load_config()).list_tools())
+    assert sorted(manifest["capabilities"]["tools"]) == sorted(t.name for t in tools)
+    assert sorted(manifest["capabilities"]["reads"]) == sorted(
+        t.name for t in tools if t.annotations is not None and t.annotations.readOnlyHint)
 
 
 def test_the_mcp_interface_keeps_its_contract():
